@@ -796,6 +796,8 @@ combine 内核 `combine_impl`（`deep_ep/include/deep_ep/impls/combine.cuh:15-35
 
 之所以分成三种，是因为容量与拓扑产生了矛盾：默认路径只需显存，而启用 CPU 弹性内存段后需要把 GPU 与 CPU 物理内存拼成一段连续 VA；hybrid 模式下每个 rank 还要能访问同节点其他 rank 的 CPU 段，映射关系更复杂。`csrc/kernels/backend/symmetric.hpp:291-317` 的选择逻辑是：无 CPU 段用 `GPUSymmetricMemory`；有 CPU 段且 `allow_hybrid_mode` 用 `HybridElasticSymmetricMemory`，否则用 `ElasticSymmetricMemory`（`:299-310`）。三者的内存构成与适用场景如下，读表时关注「内存构成」一列。
 
+CPU 段的定位需要单独说明：它为扩容而存在，不是通信路径的一部分。GPU 发起通信只要求目标内存已注册，host 的 NUMA 内存同样可以被网卡 DMA，所以把 CPU 段放进窗口并不改变「谁发起、在哪执行」；但这类内存的带宽与延迟远低于 HBM，不适合承载热路径上的 token，主要用于显存放不下时的缓冲区扩容、Engram 存储，以及显存不均衡的 EP。也正因为窗口注册覆盖整段（`nccl.cu:141` 的 `num_bytes` 含 CPU 段），hybrid 下才需要把同节点各 rank 的 CPU 段逐段映射进本地 VA。
+
 | 实现类 | 定义位置 | 内存构成 | 适用场景 |
 |--------|---------|---------|---------|
 | `GPUSymmetricMemory` | `symmetric.hpp:124-140` | 纯 GPU 显存（`ncclMemAlloc`） | 默认路径，数据全在显存 |
