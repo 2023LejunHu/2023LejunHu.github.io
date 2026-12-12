@@ -408,6 +408,22 @@ V2 的获取逻辑集中在 `get_nccl_comm_handle`（`deep_ep/utils/comm.py:42-7
 
 上一节拿到 communicator，本节回答「有了句柄之后还要准备哪些资源、按什么顺序准备」。它从 2.1 节的结论引出：communicator 只是控制面句柄，GPU 内核还不能直接用它发 RDMA。读完应能回答：构造 `NCCLSymmetricMemoryContext` 的四步各自依赖什么、每步产出的字段被谁消费、以及 GIN 需求参数从哪里来。1.4 节说明了 V2 为何只需一个已有的 communicator，GIN 需求参数的来源就在第 1 步展开。
 
+**先补三个前置问题。** 2.1 节说 communicator 只是控制面句柄，这句话需要展开。
+
+第一，`ncclComm` 里存的是什么。这个结构（`src/include/comm.h:523-797`）包含 rank 与总 rank 数、节点与本地 rank 映射、拓扑（`topo`）、channel 规划（`channels`）、每个 peer 的连接载体、proxy 连接（`gproxyConn`）、网络插件上下文（`netContext`/`ginContext`）以及通信域标识（`magic`、`commHash`）。这些都是 Host 进程内的 C++ 对象，指针只在 Host 地址空间有效。**QP 不是它的公开字段**：NCCL 把 QP 交给网络 transport/插件按连接创建和管理，`ncclComm` 只通过 channel/peer 间接引用这些资源；DeepEP 真正要用的 GIN 上下文（QP 挂在这些 context 上）是在第 1 步用 `reqs.ginContextCount` 向 `ncclDevCommCreate` 申请的（`nccl.cu:92`）。
+
+第二，为什么 Host 侧信息不够。三个限制：其一，内核运行在 GPU 上，只能读 device 可见的地址，Host 结构体的地址对它无效；其二，MoE 要把 token 写进对端缓冲区，而各进程用 `cudaMalloc` 得到的虚拟地址通常互不相同，网卡也不能访问未注册的内存，必须让各 rank 分配同布局的内存并注册，内核才能用「窗口基址 + 偏移」或对端 LSA 指针算出目标地址；其三，这次调用有多少 token、每个 token 去哪个 rank，要等 `topk_idx` 进入内核才知道，Host 预先算不出。于是「资源句柄」在构造期做成 device 可读的形式，「布局」留到内核里现算（2.4）。
+
+第三，这几步各自产出什么。`ncclDevCommCreate`（`src/dev_runtime.cc:1502`）把 Host 侧资源投影成 `ncclDevComm_t`：rank/nRanks、LSA 域大小、窗口表、GIN 句柄与 signal 表、barrier handle 等（`src/include/nccl_device/impl/comm__types.h:27-66`），内核按值拿到它（`dispatch.cuh:42`），里面全是 device 指针与计数。对称内存保证同一偏移在各 rank 上是同一逻辑位置（`csrc/kernels/backend/symmetric.hpp`）。窗口注册（`ncclCommWindowRegister`，`src/dev_runtime.cc:1333`）把这段内存登记给 NCCL，返回 `ncclWindow_t`；随后用 `ncclGetLsaDevicePointer` 逐 peer 取出 LSA 指针（`nccl.cu:141-147`）。此后 `gin.put` 只需窗口、偏移与目标 rank，NVLink 路径则直接用 LSA 指针做 TMA store（2.5）。
+
+补充一点调用语义：**这一步不是两边同时初始化**。是 DeepEP 调用 NCCL 的集合 API，NCCL 在调用内部完成资源分配与跨 rank 协商，DeepEP 同步等它返回；DeepEP 侧没有后台线程参与这件事。NCCL 内部的结构是「登记需求、之后统一执行」，链条分三步：
+
+1. `ncclDevCommCreate`（`src/dev_runtime.cc:1502`）只做参数校验，把深拷贝后的 `reqs` 放进 `comm->devrState.commCreateTaskQueue`（`src/include/dev_runtime.h:73`），然后走 `ncclGroupEndInternal`。
+2. group 结束时，`ncclCommGroupRegisterSymmetric`（`src/group.cc:255-278`）从队列取出任务，调用 `ncclDevrCommCreateInternal`（`src/dev_runtime.cc:1078`）真正分配 GIN 上下文、signal 表并填 `ncclDevComm_t`。
+3. `asyncJobLaunch`（`src/group.cc:469-505`）在单任务时直接同步执行，多任务时起线程并 join，所以 `ncclDevCommCreate` 返回时资源已经就绪。
+
+「等待」发生在与对端同步的地方，而不是等 DeepEP 再补信息：`ncclGinConnectOnce`（`src/gin/gin_host.cc:80`）用 `bootstrapAllGather` 交换每个 rank 的 GIN 设备数与连接句柄（`:131`、`:165`）；窗口注册同样是集合调用、内部带 barrier（`nccl.cu:136-137` 的注释即此意）。所以所有 rank 必须以相同顺序、相同参数调用这些接口，否则会卡在集合点——这也是 `ElasticBuffer` 构造必须在所有 rank 上以相同配置执行的原因。
+
 拿到 communicator 后，`ElasticBuffer.__init__` 构造 C++ runtime（`deep_ep/buffers/elastic.py:346-354`），后者在 `csrc/elastic/buffer.hpp:107-114`（创建语句在 `:111-114`）创建 `NCCLSymmetricMemoryContext`。这个构造函数（`csrc/kernels/backend/nccl.cu:62-148`）是 DeepEP 与 NCCL 衔接最密集的一段，按真实执行顺序分四步。之所以必须分成四步，是因为存在一条时序依赖链：设备上下文要靠 communicator 查询能力后才能声明；通信域划分排在 `ncclDevCommCreate` 之后执行，但查询本身用的是 Host 侧 communicator（`ncclTeamLsa(comm)`，`nccl.cu:111`），并不依赖设备上下文；内存分配要按域的大小决定形态；窗口注册又必须等内存就绪并让全体 rank 同步，最后才能逐 peer 取 LSA 指针。下表给出这条依赖链的总览，读表时关注「依赖」一列，它解释了为什么不能把四步合并成一次调用。
 
 | 步骤 | 依赖 | 主要产物 |
@@ -620,7 +636,9 @@ static void __instantiate_kernel() {{
 
 要区分两点：槽位号只保证位置不重叠，不保证顺序稳定。非缓存模式下接收端的 token 顺序就是原子到达顺序，而 copy epilogue 是按「先段、再段内槽位」遍历的（`dispatch_copy_epilogue.cuh:68-81`），两者不一致，所以 `deterministic_sort`（2.6 节）要以 `recv_src_metadata` 第一列的源 token 编号为键重排输出与元数据（`elastic.py:122-133`、`:149-154`）；缓存模式下位置已由上一轮固定，展开模式的 copy epilogue 直接从 `recv_src_metadata` 的第 `2 + lane` 列读出目标位置（`dispatch_copy_epilogue.cuh:117-119`），非展开模式的目标位置则仍是接收序号 `i`（`:116`）。
 
-**第 1 阶段：运行时动态计数**（`dispatch.cuh:79-115`）。参与统计的是 1.2 节定义的 notify warps，即 `dispatch.cuh:79` 判断为 `warp_idx < kNumNotifyWarps` 的那四个 warp。它们逐 token 读 `topk_idx`，用共享内存原子加统计「每个 expert 收到几个 token」和「每个 rank 收到几个 token」，后者对同一 token 的多个专家做去重。下面这段代码要重点看 `:98-99` 的 lane 分工、`:101` 的专家计数与 `:105-106` 的去重计数。
+**notify warp 做什么，为什么单独设。** 这一组 warp 不碰数据，只做统计与通知，职责横跨逐 token 统计、跨 block 与跨 rank 汇总、等待对端后求和对齐、以及前缀和与 Host 回传（下面按阶段展开）。名字里的 notify 指它的核心动作：把本 rank 的接收量写给各对端，同时读回对端写给自己的计数。把它单独交给每个 block 的 4 个 warp（`kNumNotifyWarps`，`csrc/kernels/elastic/dispatch.hpp:130`）而不是让所有 warp 分摊，原因是计数是全局依赖、搬运只需要本地依赖：分开之后，dispatch warp 不必等统计完成就能取槽位、发数据；相比 V1 用专用 SM 承担同一职责，V2 把它压到 warp 粒度，省下的 SM 可以给搬运或计算。
+
+**第 1 阶段：运行时动态计数**（`dispatch.cuh:79-115`）。参与统计的是上一段所说的 notify warps（1.2 节定义的角色）。它们逐 token 读 `topk_idx`，用共享内存原子加统计「每个 expert 收到几个 token」和「每个 rank 收到几个 token」，后者对同一 token 的多个专家做去重。下面这段代码要重点看 `:98-99` 的 lane 分工、`:101` 的专家计数与 `:105-106` 的去重计数。
 
 ```cpp
 // 中文注释为笔记所加（以「笔记：」开头）；以下为 deep_ep/include/deep_ep/impls/dispatch.cuh:98-106 原文，未省略
@@ -695,7 +713,13 @@ static void __instantiate_kernel() {{
 
 上一节出现了 `NCCLGin::put` / `get_sym_ptr` / `put_value`，也留下了「分流判定依据」这个未闭合点；1.3 节末同样预告过 `is_nvlink_accessible` 的作用，本节一并回答：DeepEP 如何把 NCCL 设备侧 GIN API 包装成「按目标 rank 自动选路」的接口。1.4 节把这次后端切换概括为「更轻量」，轻量之后的实现代价就集中在这一层封装上。读完应能回答：三个 Team 各自的 rank 集合、对称指针何时可用、各封装方法映射到哪个 NCCL API、以及 QP 与 warp 的对应关系。代码在 `deep_ep/include/deep_ep/common/handle.cuh`。
 
-先交代术语。Team 是 communicator 内的 rank 子集（`src/include/nccl_device/core.h:45-47` 的 `ncclTeam { nRanks, rank, stride; }`），NCCL 预定义 World（全体 rank）、Lsa（同 NVLink 域）、Rail（跨节点中处于相同 rail 位置的 rank）三个，`core.h:55-57` 定义对应的 tag 类型 `ncclTeamTagWorld` / `ncclTeamTagLsa` / `ncclTeamTagRail`；rail 的定义见 `docs/userguide/source/usage/deviceapi.rst:221-222`，即各节点内编号相同的 GPU 组成的集合。构造时（`handle.cuh:11-35`）保存 `ncclDevComm_t` 与 `ncclWindow_t`，用 `qp_idx` 构造 NCCL 提供的 `ncclGin` 对象，并一次性取好三个 Team 与本 rank 的 LSA 窗口基址。下面这段代码重点看初始化列表里三个 Team 的取得方式与 `:34` 的 `lsa_base_ptr`。
+先交代术语。Team 是 communicator 内的 rank 子集（`src/include/nccl_device/core.h:45-47` 的 `ncclTeam { nRanks, rank, stride; }`），NCCL 预定义 World（全体 rank）、Lsa（同 NVLink 域）、Rail 三个，`core.h:55-57` 定义对应的 tag 类型 `ncclTeamTagWorld` / `ncclTeamTagLsa` / `ncclTeamTagRail`。rail 的定义是「在各 LSA 域内编号相同的 peer 集合」（`docs/userguide/source/usage/deviceapi.rst:221-222`）：它从每个 LSA 域（通常是一个节点内的 NVLink 域）中挑出 local rank 为 n 的 GPU 组成一个 team，因此 rail team 与 LSA team 正交，stride 等于 LSA 域大小而不是 1（同文件 `:224-226`）。
+
+两节点各 8 卡的例子：LSA 是 {0..7} 与 {8..15} 两个域，rail 0 是 {0, 8}、rail 1 是 {1, 9}，其余类推，每个 rail 的 stride 为 8。物理上这对应常见的 rail-optimized 布线：每个节点的第 n 块 GPU 接第 n 个网卡与 leaf 交换机平面，跨节点同编号 GPU 之间只经过一层交换，不同编号之间要过 spine。NCCL 文档把这一点写成假设——「本地 LSA 域内的 rank n 与所有远端 LSA 域的对应 rank n 有直接网络连通」（`:226-228`）。
+
+这也是 DeepEP 在 hybrid 模式下把 GIN 连接类型设为 RAIL 的原因（`nccl.cu:98`）：只与同 rail 的 peer 建链，跨机连接数从「每个远端 rank 一条」降到「每个远端节点一条」，建链与句柄数量随之下降（`src/gin/gin_host.cc:147-154` 用 `ncclTeamRail` 与 `ncclTeamRankToWorld` 换算）。需要注意，rail 是 NCCL 按 local rank 对齐得出的**逻辑**集合，是否真的落在同一交换平面取决于实际布线与拓扑发现；文档给出的是常见部署的假设，不是强制保证。单节点时 rail 退化，只有跨节点才有意义。
+
+构造时（`handle.cuh:11-35`）保存 `ncclDevComm_t` 与 `ncclWindow_t`，用 `qp_idx` 构造 NCCL 提供的 `ncclGin` 对象，并一次性取好三个 Team 与本 rank 的 LSA 窗口基址。下面这段代码重点看初始化列表里三个 Team 的取得方式与 `:34` 的 `lsa_base_ptr`。
 
 ```cpp
 // 中文注释为笔记所加（以「笔记：」开头）；以下为 deep_ep/include/deep_ep/common/handle.cuh:26-35 原文，未省略
