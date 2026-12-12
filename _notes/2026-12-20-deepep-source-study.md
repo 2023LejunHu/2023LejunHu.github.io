@@ -742,6 +742,8 @@ static void __instantiate_kernel() {{
 
 `is_nvlink_accessible`（`handle.cuh:37-54`）依据 Team 类型判断目标 rank 是否能用对称指针直达。这里用到了 `handle.cuh:12-17` 定义的一组宏，例如 `IS_TEAM_LSA(code)` 展开为 `if constexpr (std::is_same_v<team_t, ncclTeamTagLsa>) { code }`，是编译期按模板 tag 选择分支，运行期不产生判断；`TEAM_WORLD_RAIL()`（`:17`）则按 tag 在 `team_world` 与 `team_rail` 之间选一个作为 GIN 调用的目标 Team。三种判定分别是：Lsa 恒为可达（`:39-41`）；World 下要求 `team_rail.rank * team_lsa.nRanks <= dst_rank_idx < (team_rail.rank + 1) * team_lsa.nRanks`（`:46-47`），例如 2 个节点各 8 个 GPU 时，节点 1 的 rank 编号是 8..15，只有落在这个区间的目标才与本地同 NVLink 域；Rail 下只有 `team_rail.rank == dst_rank_idx` 可达（`:50-53`）。`get_sym_ptr`（`:64-92`）在可达时用 `ncclGetLsaPointer(nccl_window, get_sym_offset(ptr), dst_nvl_rank_idx)`（`:88-89`）把本地窗口偏移换算成该 peer 的窗口地址，本地 rank 则直接返回原指针（`:84-85`），不可达时返回 `nullptr`。2.4 节里 `dst_ptr != nullptr` 的分支正是以此为依据。
 
+这里需要区分两类机制：`get_sym_ptr` 返回的指针指向的并不是本地 HBM，而是被映射进本地 VA 的 peer 显存。NCCL 把 LSA 域内每个 peer 的物理段映射到 `lsaFlatBase + r*bigSize + bigOffset`（`NCCL_Gin_and_Symmetric_Memory.md:232`、`:279-290`），本地页表项因此指向对端显存。设备侧算出这个地址后就是一次普通 load/store：GPU 的地址转换与 NVLink 控制器把它识别为 peer 访问，自动发出 NVLink 读写事务，由对端显存控制器执行并返回；没有 WQE、doorbell、完成队列，也没有网卡或 CPU 参与。所以 LSA 路径是「直接读写对端显存」，不是「GPU 之间发消息」；跨节点时该地址不在本地 VA 中，`get_sym_ptr` 返回 `nullptr`，才改走 `gin.put` 的消息路径。同步语义也随之不同：LSA 依赖内存序、fence 与 `gpu_barrier` 的到达保证，GIN 依赖网卡与 signal 的完成语义；dispatch 内核末尾的全体 barrier 对两条路径都必要。
+
 其余封装方法把不同形态的远程操作映射到 NCCL 设备侧 API。下表回答「每个方法最终落到哪个 NCCL 调用」，读表时关注「映射」一列；所有方法都遵循同一原则：对称指针可达时直接访存，不可达时才动用 GIN。
 
 | 方法 | 位置 | 映射到的 NCCL API |
