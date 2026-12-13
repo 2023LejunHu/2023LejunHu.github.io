@@ -586,7 +586,7 @@ pybind 把 `runtime.dispatch` 绑定到 C++ 的 `ElasticBuffer::dispatch`（`csr
 
 运行期才知道的参数先被拼成源码，再交给编译器生成可加载内核，最后才启动；这三步分别落在 `csrc/jit/launch_runtime.hpp`、`csrc/jit/compiler.hpp` 与 `dispatch.hpp:91-127`。
 
-V2 的内核是**运行期 JIT 编译**的（`README.md:13`），包级初始化 `deep_ep/__init__.py:71-84` 的 `init_jit` 会把 CUDA/NCCL 根路径传给 C++ 编译器对象。`generate` 并非凭空生成算法，而是把运行期才知道的模板参数拼成一段仅用于实例化的源码（`dispatch.hpp:51-89` 的 `generate_impl`）。下面这段代码要重点看单花括号占位符、双花括号转义与 `reinterpret_cast<void*>(&{})` 这一句。
+V2 的内核是**运行期 JIT 编译**的（`README.md:13`），包级初始化 `deep_ep/__init__.py:71-84` 的 `init_jit` 会把 CUDA/NCCL 根路径传给 C++ 编译器对象。`generate` 并非凭空生成算法，而是把运行期才知道的模板参数拼成一段仅用于实例化的源码（`dispatch.hpp:51-89` 的 `generate_impl`）。下面这段代码要重点看三处：`R"(` 原始字符串、`{}` 与 `{{}}` 的区别、以及 `reinterpret_cast<void*>(&{})` 取地址。
 
 {% raw %}
 ```cpp
@@ -603,9 +603,13 @@ static void __instantiate_kernel() {{
 ```
 {% endraw %}
 
-这段源码里没有任何算法语句，唯一的作用是让 NVCC 实例化 `func_name` 指定的那个模板特化，并把它发射进 CUBIN。
+这段源码没有任何算法语句，唯一作用是让 NVCC 实例化 `func_name` 指定的模板特化，并在 CUBIN 里留下该 kernel 的符号。
 
-其中几处写法容易误读，逐一展开。`{}` 是 `fmt::format` 的占位符，按实参顺序替换为 `header_name` 与 `func_name`；源码里连续两个左花括号与连续两个右花括号是 fmt 的转义，输出单个字面量花括号，若少写一层会被当成格式字段而报错。`func_name` 由 `dispatch.hpp:55-65` 用 15 个 `{}` 拼出 `dispatch_impl<...>`，或由 `:68-77` 用 16 个 `{}` 拼出 `hybrid_dispatch_impl<...>`，实参依次是 `is_scaleup_nvlink`、`do_cpu_sync`、`reuse_slot_indices`、`num_sms`、warp 数、域大小、token 布局、`num_experts`、`num_topk`、`expert_alignment`、`num_qps`、`num_timeout_cycles`。`header_name` 按 `args.num_scaleout_ranks == 1` 选择：单机（direct 模式）选 `dispatch`（`:53-54`），跨机（hybrid 模式）选 `hybrid_dispatch`（`:67`）。`reinterpret_cast<void*>(&func_name)` 对 `__global__` 函数模板的特化取地址，迫使编译器实例化并保留该 kernel 符号；这是必需的，因为 `csrc/jit/kernel_runtime.hpp:31-55` 用 `cuobjdump -symbols` 从 CUBIN 中找出唯一的 kernel 符号，而仅仅 `#include` 模板定义不会生成任何 kernel。`num_timeout_cycles` 的来源链也在此闭合：`elastic.py:245` 的 `num_gpu_timeout_secs=100` 经 `buffer.hpp:121-123` 乘以 GPU 时钟率变成周期数，再经 `dispatch.hpp:210` 填入 `Args`、`:65` 拼成模板实参。
+几个语法点分开看。`R"( ... )"` 是 C++11 的原始字符串字面量：括号之间的内容按字面保留，引号、反斜杠与换行都不需要转义。这里要生成的正是一段含 `#include`、引号和换行的 CUDA 源码，若用普通字符串字面量，就得写成一行并逐处插入 `\n` 与 `\"`，可读性差且容易漏转义。`{}` 是 `fmt::format` 的占位符，按实参顺序替换为 `header_name` 与 `func_name`；`{{` 与 `}}` 是 fmt 的转义，输出单个字面量花括号，用来构造 `static void __instantiate_kernel() { ... }` 的函数体。`&{}` 对模板特化取地址，`static` 让这个仅用于实例化的函数只在本翻译单元可见。
+
+变量来源与语法无关，单独说明。`header_name` 按 `num_scaleout_ranks == 1` 选择：单机（direct 模式）取 `dispatch`，跨机（hybrid 模式）取 `hybrid_dispatch`（`dispatch.hpp:53-54`、`:67`）。`func_name` 是模板特化的完整字符串，`dispatch_impl<...>` 由 15 个实参拼成、`hybrid_dispatch_impl<...>` 由 16 个实参拼成（`:55-77`），实参涵盖是否 NVLink、是否 CPU 同步、是否复用槽位、SM 与 warp 数、域大小、token 布局、专家与 top-k、QP 数与超时周期，具体顺序对照 `dispatch.cuh:17-30` 的模板参数即可。`num_timeout_cycles` 是其中之一，来源链是 `elastic.py:245` 的 `num_gpu_timeout_secs` 经 `buffer.hpp:121-123` 乘以 GPU 时钟率变成周期数，再由 `dispatch.hpp:210` 填入 `Args`。
+
+`reinterpret_cast<void*>(&func_name)` 单独看也有必要：`csrc/jit/kernel_runtime.hpp:31-55` 用 `cuobjdump -symbols` 从 CUBIN 中找出唯一的 kernel 符号，而单纯 `#include` 模板定义不会产生任何 kernel；取地址迫使编译器实例化并保留该符号。
 
 `generate` 与 `build` 的实现如下。`generate` 是基类 `jit::LaunchRuntime::generate`（`csrc/jit/launch_runtime.hpp:33-46`），先调用派生类 `DispatchRuntime::generate_impl`（`:34`），再把 include 部分的哈希写到源码首行（`:37-42`）。`build`（`csrc/jit/compiler.hpp:111-160`）按 `name$$signature$$flags$$code` 计算缓存键（`:112-113`），命中 `kernel_runtime_cache` 就直接返回（`:115-117`）；未命中时把源码写入临时目录，调用 `NVCCCompiler::compile`（`:222-262`）执行 `nvcc ... -cubin -o ...`（`:232-233`），随后 `fsync_dir`（`:141`）并以 `std::filesystem::rename` 原子重命名整个缓存目录（`:143-154`），最后在 `KernelRuntime` 构造时加载 CUBIN（`csrc/jit/handle.hpp:36` 的 `cudaLibraryLoadFromFile`，或 Driver API 路径 `:97` 的 `lazy_cuModuleLoad`）。默认编译器对象就是 `NVCCCompiler`（`compiler.hpp:265-267`），可用 `EP_JIT_NVCC_COMPILER` 覆盖（`README.md:347`）。
 
