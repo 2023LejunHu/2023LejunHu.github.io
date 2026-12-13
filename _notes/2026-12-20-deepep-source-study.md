@@ -215,7 +215,7 @@ V2 的申请发生在创建 devComm 时，靠结构体显式声明。构造函�
 
 ## 二、从 Python 调用到 GPU 内核：完整代码骨架
 
-这是全文核心章节。上一章说明了「为什么需要专门的库」，本章回答「一次调用具体怎么跑起来」，并按初始化期与调用期两个时机把代码分层。读完应能回答：一次 `dispatch` 从 Python 到 GPU 内核经过哪几层、每层消费哪一类 NCCL 能力、哪些步骤只在构造时做一次。DeepEP 对 NCCL 的使用方式与直觉不同：它**不调用 NCCL 的集合通信 API**，而是复用 NCCL 提供的四项底层能力——communicator 句柄、`ncclDevComm` 设备上下文、对称内存窗口与 LSA 指针、GIN 设备侧 API，分别在 2.1、2.2 与 2.5 展开。行文顺序是先用 2.0 给出全链路总览，再按初始化期（2.1、2.2）与调用期（2.3 至 2.6）展开。
+这是全文核心章节。上一章说明了「为什么需要专门的库」，本章回答「一次调用具体怎么跑起来」，并按初始化期与调用期两个时机把代码分层。读完本章应能回答：一次 `dispatch` 从 Python 到 GPU 内核经过哪几层、每层消费哪一类 NCCL 能力、哪些步骤只在构造时做一次。DeepEP 对 NCCL 的使用方式与直觉不同：它**不调用 NCCL 的集合通信 API**，而是复用 NCCL 提供的四项底层能力——communicator 句柄、`ncclDevComm` 设备上下文、对称内存窗口与 LSA 指针、GIN 设备侧 API，分别在 2.1、2.2 与 2.5 展开。行文顺序是先用 2.0 给出全链路总览，再按初始化期（2.1、2.2）与调用期（2.3 至 2.6）展开。
 
 ### 2.0 全链路总览：PyTorch 调用 DeepEP 完成一次 MoE 通信
 
@@ -339,7 +339,7 @@ Python 与 C++ 两层只做参数整理与启动准备，真正的通信动作�
 
 ### 2.1 初始化期：取得 NCCL communicator
 
-上一节总览的第 1 步是取得 communicator，本节回答「DeepEP 手里为什么要有 `ncclComm_t`、它从哪里来」。这个问题从 1.4 节「V1 完全没有 `ncclComm_t`、V2 却重度依赖」的对比引出，1.4 节还说明了复用为什么是默认路径，本节给出三条分支的判断细节：`ncclComm_t` 是 NCCL communicator 的句柄类型，也是后续 `ncclDevCommCreate`、`ncclCommWindowRegister` 等底层 API 的必需参数，而不是用来发起 `ncclAllReduce` 之类集合操作的。读完应能回答：三条获取分支的触发条件、复用与自建在生命周期上的差别、以及哪些情况会强制自建。
+上一节总览的第 1 步是取得 communicator，本节回答「DeepEP 手里为什么要有 `ncclComm_t`、它从哪里来」。这个问题从 1.4 节「V1 完全没有 `ncclComm_t`、V2 却重度依赖」的对比引出，1.4 节还说明了复用为什么是默认路径，本节给出三条分支的判断细节：`ncclComm_t` 是 NCCL communicator 的句柄类型，也是后续 `ncclDevCommCreate`、`ncclCommWindowRegister` 等底层 API 的必需参数，而不是用来发起 `ncclAllReduce` 之类集合操作的。读完本小节应能回答：三条获取分支的触发条件、复用与自建在生命周期上的差别、以及哪些情况会强制自建。
 
 在进入第一步之前，先交代 `ElasticBuffer` 这个对象，因为它与 communicator、devComm 的对应关系容易被误解。`ElasticBuffer` 不是单纯的缓冲区，而是 Python 侧对「一份通信资源 + 一套 MoE 通信接口」的封装：构造时取 communicator（`elastic.py:301`）、按配置算出缓冲区大小、分配对称内存（纯 GPU，或 GPU 与 CPU 混合的弹性内存，后者是名字中 elastic 的由来，见 2.7 节）、注册窗口、创建 devComm（`csrc/elastic/buffer.hpp:107-114` → `nccl.cu:108`），之后通过 `dispatch` / `combine` 使用（`elastic.py:855`、`:1046`）。一个 `ElasticBuffer` 持有一个 `ncclDevComm_t`；同一个 communicator 上可以建多个 buffer（例如不同 hidden 或 topk 的配置），它们共享 communicator，但各自拥有 devComm、窗口与对称内存，QP 与 signal 配额也各算一份。释放时 `finalize` 先注销窗口再销毁 devComm（`nccl.cu:155-163`）。README 的示例通常全局只建一个并按需复用（`README.md:140-146`），这也是 `README.md:29` 提示 V2 缓冲区占用比 V1 更大的原因之一：一份 buffer 对应一整套设备侧资源。
 
@@ -406,7 +406,7 @@ V2 的获取逻辑集中在 `get_nccl_comm_handle`（`deep_ep/utils/comm.py:42-7
 
 ### 2.2 初始化期：设备上下文、对称内存与窗口注册
 
-上一节拿到 communicator，本节回答「有了句柄之后还要准备哪些资源、按什么顺序准备」。它从 2.1 节的结论引出：communicator 只是控制面句柄，GPU 内核还不能直接用它发 RDMA。读完应能回答：构造 `NCCLSymmetricMemoryContext` 的四步各自依赖什么、每步产出的字段被谁消费、以及 GIN 需求参数从哪里来。1.4 节说明了 V2 为何只需一个已有的 communicator，GIN 需求参数的来源就在第 1 步展开。
+上一节拿到 communicator，本节回答「有了句柄之后还要准备哪些资源、按什么顺序准备」。它从 2.1 节的结论引出：communicator 只是控制面句柄，GPU 内核还不能直接用它发 RDMA。读完本小节应能回答：构造 `NCCLSymmetricMemoryContext` 的四步各自依赖什么、每步产出的字段被谁消费、以及 GIN 需求参数从哪里来。1.4 节说明了 V2 为何只需一个已有的 communicator，GIN 需求参数的来源就在第 1 步展开。
 
 **先补三个前置问题。** 2.1 节说 communicator 只是控制面句柄，这句话需要展开。
 
@@ -544,7 +544,7 @@ LSA 的定义见 `docs/userguide/source/usage/deviceapi.rst:13`（Load/Store Acc
 
 ### 2.3 调用期：从 `dispatch()` 到内核启动
 
-上一节把初始化期资源准备完毕，本节回答「每次调用时 Host 侧做了什么、内核是怎么被编译出来的」。它从 2.2 节的结论引出：控制面只需一次，调用期只做参数整理与启动。读完应能回答：Python 层整理哪些参数、C++ 启动器如何填 `Args`、JIT 三步各自由哪个文件实现、以及运行期才知道的信息如何变成编译期常量。1.4 节说明了改成 JIT 的动机与代价，本节把这条链路从头走到尾。
+上一节把初始化期资源准备完毕，本节回答「每次调用时 Host 侧做了什么、内核是怎么被编译出来的」。它从 2.2 节的结论引出：控制面只需一次，调用期只做参数整理与启动。读完本小节应能回答：Python 层整理哪些参数、C++ 启动器如何填 `Args`、JIT 三步各自由哪个文件实现、以及运行期才知道的信息如何变成编译期常量。1.4 节说明了改成 JIT 的动机与代价，本节把这条链路从头走到尾。
 
 现在进入每次调用的路径。Python 侧 `ElasticBuffer.dispatch`（`deep_ep/buffers/elastic.py:855-1033`）先做参数整理：自动推断 SM 与 QP 数（`:926-930`，未指定时调用 `get_theoretical_num_sms` / `get_theoretical_num_qps`，并断言 `num_qps <= self.num_allocated_qps`）、解包 FP8 的 `(x, sf)`（`:932-933`，FP8 是 8 位浮点格式，输入为「数据张量 + SF 缩放因子张量」的二元组）、复用已有 `handle` 中的缓存布局（`:937-956`），然后把一长串参数交给 C++ runtime（`:976`）。下面这段代码重点看 `:964-976` 的返回值解包与 `:976` 的调用入口。
 
@@ -613,7 +613,7 @@ static void __instantiate_kernel() {{
 
 ### 2.4 内核期：`dispatch_impl` 的三个阶段
 
-上一节把模板特化编译并启动，本节回答「内核拿到逐 token 的路由后怎样算出接收布局并搬运数据」。它从 2.3 节的结论引出：既然 `topk_idx` 只在运行期可知、布局又必须精确，内核就必须自己计算，而不能依赖 Host 预先排好。读完应能回答：三个阶段各自解决什么、哪些 warp 参与、产物被谁使用、以及机内与跨机两条数据路径如何分流。1.4 节提到 V2 把资源单位从 block 换成 warp，本节的第 1 阶段正是这种分工的落点。
+上一节把模板特化编译并启动，本节回答「内核拿到逐 token 的路由后怎样算出接收布局并搬运数据」。它从 2.3 节的结论引出：既然 `topk_idx` 只在运行期可知、布局又必须精确，内核就必须自己计算，而不能依赖 Host 预先排好。读完本小节应能回答：三个阶段各自解决什么、哪些 warp 参与、产物被谁使用、以及机内与跨机两条数据路径如何分流。1.4 节提到 V2 把资源单位从 block 换成 warp，本节的第 1 阶段正是这种分工的落点。
 
 `dispatch_impl`（`deep_ep/include/deep_ep/impls/dispatch.cuh:17-45`，模板参数在 `:17-30`、`__global__` 函数声明在 `:31-45`、函数体至 `:409`）的模板参数就是上一节 JIT 拼进去的那些，内核签名接收 `x`、`topk_idx`、workspace、缓冲区以及 `ncclDevComm_t` / `ncclWindow_t`。内核内部按 warp 角色分三段，这样分段的动机是一条数据依赖：不知道各 rank 收多少 token，就无法确定接收区的分段；没有分段偏移，就无法给 token 分配目标 slot；slot 未定，数据搬运就不能开始；搬运完成还需要一个全体 rank 的到达保证。下表给出各段的职责与产物，读表时关注「产物」一列，它串起了后面的 `EPHandle` 与 combine。
 
@@ -711,7 +711,7 @@ static void __instantiate_kernel() {{
 
 ### 2.5 设备侧 GIN 封装：Team 判定与两条数据路径
 
-上一节出现了 `NCCLGin::put` / `get_sym_ptr` / `put_value`，也留下了「分流判定依据」这个未闭合点；1.3 节末同样预告过 `is_nvlink_accessible` 的作用，本节一并回答：DeepEP 如何把 NCCL 设备侧 GIN API 包装成「按目标 rank 自动选路」的接口。1.4 节把这次后端切换概括为「更轻量」，轻量之后的实现代价就集中在这一层封装上。读完应能回答：三个 Team 各自的 rank 集合、对称指针何时可用、各封装方法映射到哪个 NCCL API、以及 QP 与 warp 的对应关系。代码在 `deep_ep/include/deep_ep/common/handle.cuh`。
+上一节出现了 `NCCLGin::put` / `get_sym_ptr` / `put_value`，也留下了「分流判定依据」这个未闭合点；1.3 节末同样预告过 `is_nvlink_accessible` 的作用，本节一并回答：DeepEP 如何把 NCCL 设备侧 GIN API 包装成「按目标 rank 自动选路」的接口。1.4 节把这次后端切换概括为「更轻量」，轻量之后的实现代价就集中在这一层封装上。读完本小节应能回答：三个 Team 各自的 rank 集合、对称指针何时可用、各封装方法映射到哪个 NCCL API、以及 QP 与 warp 的对应关系。代码在 `deep_ep/include/deep_ep/common/handle.cuh`。
 
 先交代术语。Team 是 communicator 内的 rank 子集（`src/include/nccl_device/core.h:45-47` 的 `ncclTeam { nRanks, rank, stride; }`），NCCL 预定义 World（全体 rank）、Lsa（同 NVLink 域）、Rail 三个，`core.h:55-57` 定义对应的 tag 类型 `ncclTeamTagWorld` / `ncclTeamTagLsa` / `ncclTeamTagRail`。rail 的定义是「在各 LSA 域内编号相同的 peer 集合」（`docs/userguide/source/usage/deviceapi.rst:221-222`）：它从每个 LSA 域（通常是一个节点内的 NVLink 域）中挑出 local rank 为 n 的 GPU 组成一个 team，因此 rail team 与 LSA team 正交，stride 等于 LSA 域大小而不是 1（同文件 `:224-226`）。
 
@@ -769,7 +769,7 @@ QP 的分配由 `comm::get_qp_mode`（`deep_ep/include/deep_ep/common/comm.cuh:5
 
 ### 2.6 combine 与 `EPHandle`：布局信息如何跨两次调用传递
 
-上一节闭合了内核的选路问题，本节回答「dispatch 算出的布局怎样被 combine 复用」。这个问题从 2.4 节的产物引出：前缀和、slot 索引、源元数据都是内核算出来的，若 combine 再算一遍既浪费又可能与前次不一致。读完应能回答：`EPHandle` 保存哪些字段、各字段在 combine 中起什么作用、缓存 handle 如何跳过重复计算。
+上一节闭合了内核的选路问题，本节回答「dispatch 算出的布局怎样被 combine 复用」。这个问题从 2.4 节的产物引出：前缀和、slot 索引、源元数据都是内核算出来的，若 combine 再算一遍既浪费又可能与前次不一致。读完本小节应能回答：`EPHandle` 保存哪些字段、各字段在 combine 中起什么作用、缓存 handle 如何跳过重复计算。
 
 2.3 与 2.4 节以 dispatch 为主线，它把 token 送到目标 rank；本节补齐 combine，它要把专家算完的结果按原路由送回并归约。两者之间靠 `EPHandle` 传递布局信息，这是 V2 接口设计里值得单独看的一点。
 
@@ -794,7 +794,7 @@ combine 内核 `combine_impl`（`deep_ep/include/deep_ep/impls/combine.cuh:15-35
 
 ### 2.7 对称内存的三种实现
 
-2.2 节第 3 步提到 `symmetric::alloc` 会按条件选实现，本节回答「为什么需要三种内存形态、各自解决什么约束」。它从 2.2 节的结论引出：内存必须同时满足「可供 NCCL 注册为窗口」「2 MB 对齐」「能容纳可能超出显存容量的数据」。读完应能回答：三种实现的选择条件、内存构成、以及 DeepEP 通过哪些手段影响 NCCL 对这段内存的处理。
+2.2 节第 3 步提到 `symmetric::alloc` 会按条件选实现，本节回答「为什么需要三种内存形态、各自解决什么约束」。它从 2.2 节的结论引出：内存必须同时满足「可供 NCCL 注册为窗口」「2 MB 对齐」「能容纳可能超出显存容量的数据」。读完本小节应能回答：三种实现的选择条件、内存构成、以及 DeepEP 通过哪些手段影响 NCCL 对这段内存的处理。
 
 之所以分成三种，是因为容量与拓扑产生了矛盾：默认路径只需显存，而启用 CPU 弹性内存段后需要把 GPU 与 CPU 物理内存拼成一段连续 VA；hybrid 模式下每个 rank 还要能访问同节点其他 rank 的 CPU 段，映射关系更复杂。`csrc/kernels/backend/symmetric.hpp:291-317` 的选择逻辑是：无 CPU 段用 `GPUSymmetricMemory`；有 CPU 段且 `allow_hybrid_mode` 用 `HybridElasticSymmetricMemory`，否则用 `ElasticSymmetricMemory`（`:299-310`）。三者的内存构成与适用场景如下，读表时关注「内存构成」一列。
 
@@ -818,7 +818,7 @@ Hybrid 实现还多一层进程间协作：每个 rank 用 `create_cpu_handle`�
 
 ### 2.8 两代后端：从 NVSHMEM 到 NCCL Gin
 
-前面各节都沿 V2 路径，本节补齐 V1 的跨节点实现，回扣 1.4 节「V1 完全没有 `ncclComm_t`」、后端切换与 2.1 节「V2 何时自建 communicator」三处伏笔。读完应能回答：V1 初始化交换了哪些资源、IBGDA 的作用、V2 切换后端后在两个通信域里各改用哪条路径、以及这次切换损失了什么能力。
+前面各节都沿 V2 路径，本节补齐 V1 的跨节点实现，回扣 1.4 节「V1 完全没有 `ncclComm_t`」、后端切换与 2.1 节「V2 何时自建 communicator」三处伏笔。读完本小节应能回答：V1 初始化交换了哪些资源、IBGDA 的作用、V2 切换后端后在两个通信域里各改用哪条路径、以及这次切换损失了什么能力。
 
 V1 的初始化分两条线，都不经过 NCCL：机内用 CUDA IPC 共享内存，跨节点用 NVSHMEM。Python 侧 `Buffer.__init__`（`deep_ep/buffers/legacy.py:33-136`，其中 `:92-136` 是构造 runtime 与资源交换的部分）先构造 C++ runtime（`:92-93`），再交换设备 ID（`:95-97`）、IPC handles（`:99-101`）与 NVSHMEM unique ID（`:103-132`），最后调用 `runtime.sync`（`:135`）。其中启用 **IBGDA**（InfiniBand GPU Direct Async，GPU 直接访问网卡）的环境变量设置在 `legacy.py:108-110`，下面这段代码重点看三个变量分别控制什么。
 
@@ -879,7 +879,7 @@ V1 的两条路径由两套独立的内存与同步机制支撑，V2 把它们�
 
 ### 3.1 面向不规则 all-to-all 的定制内核
 
-3.0 的总账里，布局现算排在第一条，本节回答它背后的根本问题：为什么 DeepEP 不复用现成的集合操作。这个问题从 1.1 节「`ncclAlltoAll` 无法表达不等量布局」的结论引出，第二章 2.4 已给出内核里的具体做法，这里按设计意图归纳。读完应能回答：不规则布局在内核里如何现算、并行度来自哪里、布局信息为什么能与数据分离。
+3.0 的总账里，布局现算排在第一条，本节回答它背后的根本问题：为什么 DeepEP 不复用现成的集合操作。这个问题从 1.1 节「`ncclAlltoAll` 无法表达不等量布局」的结论引出，第二章 2.4 已给出内核里的具体做法，这里按设计意图归纳。读完本小节应能回答：不规则布局在内核里如何现算、并行度来自哪里、布局信息为什么能与数据分离。
 
 最根本的一点是：DeepEP 没有把 MoE 的 dispatch/combine 直接用 `ncclAlltoAll` 的等量模型表达，而是自己写了针对动态布局的内核。第二章 2.4 已经看到具体做法，这里按设计意图归纳三条：
 
@@ -891,7 +891,7 @@ V1 的两条路径由两套独立的内存与同步机制支撑，V2 把它们�
 
 ### 3.2 内核级通信带来的重叠
 
-上一节说明通信动作被写进了内核，本节回答「边界细化之后重叠粒度有什么不同」。它从 3.1 节的第三条引出来：既然数据搬运与布局计算都在 GPU 线程里完成，就不必再以「整个内核」为单位与计算划界。读完应能回答：省去了哪一段 Host 参与、warp 级重叠如何实现、以及到达保证由谁给出。
+上一节说明通信动作被写进了内核，本节回答「边界细化之后重叠粒度有什么不同」。它从 3.1 节的第三条引出来：既然数据搬运与布局计算都在 GPU 线程里完成，就不必再以「整个内核」为单位与计算划界。读完本小节应能回答：省去了哪一段 Host 参与、warp 级重叠如何实现、以及到达保证由谁给出。
 
 常规集合通信里，通信通常作为独立的内核或流任务出现，计算与通信的边界比较粗。DeepEP 借 GIN 让 GPU 内核里的线程在搬运过程中直接发起 RDMA（`dispatch.cuh:389-390`、`handle.cuh:183-196`），边界细化到 warp 与 token 级。
 
@@ -901,7 +901,7 @@ V1 的两条路径由两套独立的内存与同步机制支撑，V2 把它们�
 
 ### 3.3 面向推理的低延迟设计
 
-1.3 节把低延迟列为第三类场景，本节回答「这一场景的具体取舍是什么、两代接口如何变化」。它从 3.2 节的「重叠粒度」引出来：decode 阶段 batch 小，等待与同步的固定开销比带宽更关键。读完应能回答：V1 低延迟内核的四项取舍、V2 用哪些参数表达同类诉求、以及哪项能力并未迁移。1.4 节说 API 合并的代价是零 SM 占用的低延迟方案不再保留，本节给出这个判断的依据。
+1.3 节把低延迟列为第三类场景，本节回答「这一场景的具体取舍是什么、两代接口如何变化」。它从 3.2 节的「重叠粒度」引出来：decode 阶段 batch 小，等待与同步的固定开销比带宽更关键。读完本小节应能回答：V1 低延迟内核的四项取舍、V2 用哪些参数表达同类诉求、以及哪项能力并未迁移。1.4 节说 API 合并的代价是零 SM 占用的低延迟方案不再保留，本节给出这个判断的依据。
 
 V1 提供了独立的 `low_latency_dispatch` / `low_latency_combine` 接口（`deep_ep/buffers/legacy.py:553`、`:624`），专为推理 decode 的小批量、延迟敏感场景设计。几个可核对的取舍：
 
@@ -916,7 +916,7 @@ V2 把高吞吐与低延迟 API 统一进 `ElasticBuffer`（`README.md:18`），
 
 ### 3.4 工程细节
 
-2.6 节把 `EPHandle` 的缓存复用称为「通信 handle 复用」，2.5 节则把超时检查留到本节展开。本节回答「哪些机制是两代共有、只是接口名不同」，读完应能回答：布局缓存、专家对齐、rank 屏蔽、超时诊断各自的实现位置与动机。
+2.6 节把 `EPHandle` 的缓存复用称为「通信 handle 复用」，2.5 节则把超时检查留到本节展开。本节回答「哪些机制是两代共有、只是接口名不同」，读完本小节应能回答：布局缓存、专家对齐、rank 屏蔽、超时诊断各自的实现位置与动机。
 
 以下几项是 V1/V2 共有的工程性设计，只是接口名不同（V1 用元组 handle，V2 用 `EPHandle`）：
 
@@ -931,7 +931,7 @@ V2 把高吞吐与低延迟 API 统一进 `ElasticBuffer`（`README.md:18`），
 
 ### 3.5 建议的源码阅读路径
 
-前面四节归纳了设计选择，本节回答「脱离笔记后按什么顺序自己读」。它从第二章的调用链引出来：按由浅入深的层次走完 V2 主路径，再回头看 V1 作对比。读完应能回答：每一步打开哪个文件、关注什么、以及为什么把这个文件放在这一步。
+前面四节归纳了设计选择，本节回答「脱离笔记后按什么顺序自己读」。它从第二章的调用链引出来：按由浅入深的层次走完 V2 主路径，再回头看 V1 作对比。读完本小节应能回答：每一步打开哪个文件、关注什么、以及为什么把这个文件放在这一步。
 
 读完本笔记后若想自己深入，建议按第二章的调用链顺序由浅入深，先走完 V2 主路径再回头看 V1 作对比；下表按顺序列出文件与关注点，读表时注意第 2、4、5 行分别对应初始化期、Host 启动期与设备侧封装，与 2.1 至 2.5 节一一对应。
 
