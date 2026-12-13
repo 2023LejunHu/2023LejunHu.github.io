@@ -788,6 +788,8 @@ QP 的分配由 `comm::get_qp_mode`（`deep_ep/include/deep_ep/common/comm.cuh:5
 
 `ElasticBuffer.combine`（`elastic.py:1046-1107`）从 handle 取出这些字段传给 C++ runtime（`:1091-1106`），并把 `num_sms` 默认设为 `handle.num_sms`（`:1086` 的运行时回退取值，函数签名默认值其实是 `:1051` 的 `num_sms: int = 0`）。`EPHandle` 还能作为**缓存 handle** 传回下一次 `dispatch`：类 docstring（`:28-29`）说明可复用，`dispatch` 的参数是 `:868` 的 `handle`，README 的 decode 示例（`README.md:271,284-301`）也演示了这种用法。传入后 `:937-956` 从 handle 读取 `topk_idx` 等参数、把 `do_cpu_sync` 强制设为 False，`launch_dispatch` 再把 `cached_mode` 转成 `reuse_slot_indices`（`dispatch.hpp:176`、`:202`），内核走 `dispatch.cuh:338-342` 分支跳过重复的布局计算。这就是 3.4 节所说的「通信 handle 复用」在 V2 里的具体实现。
 
+这里需要说明「缓存」的来源：`EPHandle` 自己不计算布局，它的字段全部来自第一次 dispatch 的产物。第一次调用时 `handle is None`，`_unpack_handle`（`elastic.py:530-556`）返回的十个 `cached_*` 都是 `None`，内核走非缓存分支，现算计数、前缀和、槽位与源元数据；`runtime.dispatch` 把这些张量返回给 Python（`:964-976`），再由 `:1001-1014` 的 `EPHandle(...)` 保存下来。第二次传入同一个 handle 时，`:937-956` 只是把这份保存好的布局取回、原样转交给 runtime，内核才走 `kReuseSlotIndices` 跳过重算。因此「缓存布局」不是另外维护一份副本，而是 handle 本身就是第一次调用的布局快照；传入缓存 handle 省掉的是重算与 CPU 同步，不是省掉布局本身。
+
 combine 内核 `combine_impl`（`deep_ep/include/deep_ep/impls/combine.cuh:15-35`）与 dispatch 结构对称：同样的模板特化、同样的 `NCCLGin` 与 `get_qp_mode`（`:71-74`）、前后各一次 `gpu_barrier`（`:76-80`、`:239-242`）。数据搬运同样按 NVLink 可达性分流——`:192-207` 在展开发送模式下可达时 `tma_store_1d` 直写对端、不可达时先落本地 send buffer 再 `gin.put`（`:206-207`），非展开模式在 `:230-236` 用 `gin.put` 发 RDMA。差别在于 combine 读的是专家输出、写回原 rank 并做归约，因此它依赖 `EPHandle` 里的源索引与布局信息来反向寻址；接收 token 总数则由 `:45-46` 从 `psum_num_recv_tokens_per_scaleup_rank + kNumRanks - 1` 读出。
 
 至此 dispatch 与 combine 的调用链闭合；下一节回到 2.2 节第 3 步留下的伏笔，展开 `symmetric::alloc` 的三种实现。
